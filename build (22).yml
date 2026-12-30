@@ -1,0 +1,145 @@
+name: TWRP TA3E0P02
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    env:
+      D: device/digma/TA3E0P02
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/share/swift
+
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libncurses5 lz4 cpio rsync bc bison flex zip unzip curl
+          sudo curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o /usr/local/bin/repo
+          sudo chmod a+x /usr/local/bin/repo
+
+      - name: Stock vendor_boot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download stock -R "$GITHUB_REPOSITORY" -p vendor_boot.img -D "$HOME/stock"
+
+      - name: Sources
+        run: |
+          mkdir -p ~/twrp && cd ~/twrp
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
+          repo sync -c -j8 --no-tags --no-clone-bundle --force-sync
+
+      - name: Unpack stock
+        run: |
+          cd ~/twrp
+          python3 system/tools/mkbootimg/unpack_bootimg.py --boot_img ~/stock/vendor_boot.img --out ~/unp --format=mkbootimg -0 > ~/args.bin
+          ls -l ~/unp
+
+      - name: Device tree
+        run: |
+          cd ~/twrp
+          mkdir -p $D/prebuilt $D/recovery/root/system/etc
+          cp ~/unp/dtb $D/prebuilt/dtb.img
+
+          cat > $D/AndroidProducts.mk <<'MK'
+          PRODUCT_MAKEFILES := $(LOCAL_DIR)/twrp_TA3E0P02.mk
+          COMMON_LUNCH_CHOICES := twrp_TA3E0P02-eng
+          MK
+
+          cat > $D/twrp_TA3E0P02.mk <<'MK'
+          $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit.mk)
+          $(call inherit-product, $(SRC_TARGET_DIR)/product/base.mk)
+          $(call inherit-product, $(SRC_TARGET_DIR)/product/virtual_ab_ota/launch_with_vendor_ramdisk.mk)
+          $(call inherit-product, vendor/twrp/config/common.mk)
+          PRODUCT_DEVICE := TA3E0P02
+          PRODUCT_NAME := twrp_TA3E0P02
+          PRODUCT_BRAND := DIGMA_PRO
+          PRODUCT_MODEL := Zoom TA3E0P02
+          PRODUCT_MANUFACTURER := DIGMA_PRO
+          MK
+
+          cat > $D/BoardConfig.mk <<'MK'
+          ALLOW_MISSING_DEPENDENCIES := true
+          BUILD_BROKEN_DUP_RULES := true
+          TARGET_ARCH := arm64
+          TARGET_ARCH_VARIANT := armv8-2a
+          TARGET_CPU_ABI := arm64-v8a
+          TARGET_CPU_VARIANT := generic
+          TARGET_BOARD_PLATFORM := ums9230
+          TARGET_NO_BOOTLOADER := true
+          TARGET_NO_KERNEL := true
+          TARGET_NO_RECOVERY := true
+          BOARD_BOOT_HEADER_VERSION := 4
+          BOARD_KERNEL_PAGESIZE := 4096
+          BOARD_MKBOOTIMG_ARGS += --header_version $(BOARD_BOOT_HEADER_VERSION)
+          BOARD_INCLUDE_DTB_IN_BOOTIMG := true
+          BOARD_PREBUILT_DTBIMAGE_DIR := device/digma/TA3E0P02/prebuilt
+          BOARD_RAMDISK_USE_LZ4 := true
+          BOARD_MOVE_RECOVERY_RESOURCES_TO_VENDOR_BOOT := true
+          BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE := 104857600
+          BOARD_FLASH_BLOCK_SIZE := 262144
+          AB_OTA_UPDATER := true
+          AB_OTA_PARTITIONS += vendor_boot
+          TARGET_USERIMAGES_USE_F2FS := true
+          TARGET_USERIMAGES_USE_EXT4 := true
+          TW_THEME := portrait_hdpi
+          TW_EXTRA_LANGUAGES := true
+          TW_DEFAULT_LANGUAGE := ru
+          TW_BRIGHTNESS_PATH := "/sys/class/backlight/sprd_backlight/brightness"
+          TW_MAX_BRIGHTNESS := 255
+          TW_DEFAULT_BRIGHTNESS := 150
+          TW_USE_TOOLBOX := true
+          TWRP_INCLUDE_LOGCAT := true
+          TARGET_USES_LOGD := true
+          MK
+
+          {
+            for p in system system_ext vendor product odm vendor_dlkm; do
+              echo "$p /$p erofs ro wait,logical,slotselect,first_stage_mount"
+            done
+            for p in boot vendor_boot dtbo; do
+              echo "/dev/block/by-name/$p /$p emmc defaults slotselect"
+            done
+            echo "/dev/block/by-name/misc /misc emmc defaults defaults"
+            echo "/dev/block/by-name/metadata /metadata f2fs noatime,nosuid,nodev wait,formattable"
+            echo "/dev/block/by-name/userdata /data f2fs noatime,nosuid,nodev wait,formattable"
+            echo "/dev/block/mmcblk1p1 /external_sd vfat defaults defaults"
+          } > $D/recovery/root/system/etc/recovery.fstab
+
+      - name: Build
+        run: |
+          cd ~/twrp
+          export ALLOW_MISSING_DEPENDENCIES=true
+          source build/envsetup.sh
+          lunch twrp_TA3E0P02-eng
+          mka vendorbootimage
+
+      - name: Merge with stock ramdisk
+        run: |
+          cd ~/twrp
+          R=$PWD/out/target/product/TA3E0P02/recovery/root
+          test -e "$R/system/bin/recovery"
+          mkdir ~/rd && cd ~/rd
+          F=$(ls ~/unp/vendor_ramdisk* | head -1)
+          test "$(ls ~/unp/vendor_ramdisk* | wc -l)" = 1
+          lz4 -dc "$F" | sudo cpio -idm
+          sudo rsync -aK "$R"/ ./
+          L=lib/modules/modules.load.recovery
+          for m in sprd-drm.ko focaltech_hsd.ko nt36523_i2c.ko; do
+            grep -q "$m" $L || echo "$m" | sudo tee -a $L
+          done
+          sudo find . | sudo cpio -o -H newc -R 0:0 | lz4 -l -12 > ~/new.lz4
+          cp ~/new.lz4 "$F"
+          cd ~/twrp
+          mapfile -d '' A < ~/args.bin
+          mkdir ~/result
+          python3 system/tools/mkbootimg/mkbootimg.py "${A[@]}" --vendor_boot ~/result/vendor_boot.img
+          python3 external/avb/avbtool.py add_hash_footer --image ~/result/vendor_boot.img --partition_name vendor_boot --partition_size 104857600
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twrp-TA3E0P02
+          path: ~/result/vendor_boot.img
